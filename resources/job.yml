@@ -1,0 +1,70 @@
+# Job definition included by databricks.yml (Asset Bundle).
+resources:
+  jobs:
+    your_first_cim_etl:
+      name: your-first-cim-etl-${var.env}
+      schedule:
+        quartz_cron_expression: "0 30 6 * * ?"
+        timezone_id: Asia/Taipei
+        pause_status: UNPAUSED
+      parameters:
+        - name: env
+          default: ${var.env}
+        - name: work_date
+          default: "{{job.start_time.iso_date}}"
+      tasks:
+        - task_key: simulate_sources
+          spark_python_task:
+            python_file: ./etl/tasks/simulate_sources.py
+            parameters: ["--env", "{{job.parameters.env}}",
+                         "--date", "{{job.parameters.work_date}}"]
+          job_cluster_key: job_cluster
+          max_retries: 2
+        - task_key: bronze_ingest
+          depends_on:
+            - task_key: simulate_sources
+          spark_python_task:
+            python_file: ./etl/tasks/bronze_ingest.py
+            parameters: ["--env", "{{job.parameters.env}}",
+                         "--date", "{{job.parameters.work_date}}"]
+          job_cluster_key: job_cluster
+          max_retries: 2
+        - task_key: silver_transform
+          depends_on:
+            - task_key: bronze_ingest
+          spark_python_task:
+            python_file: ./etl/tasks/silver_transform.py
+            parameters: ["--env", "{{job.parameters.env}}",
+                         "--date", "{{job.parameters.work_date}}"]
+          job_cluster_key: job_cluster
+          max_retries: 2
+        - task_key: data_quality
+          depends_on:
+            - task_key: silver_transform
+          spark_python_task:
+            python_file: ./etl/tasks/data_quality.py
+            parameters: ["--env", "{{job.parameters.env}}",
+                         "--date", "{{job.parameters.work_date}}"]
+          job_cluster_key: job_cluster
+          max_retries: 0
+        - task_key: gold_publish
+          depends_on:
+            - task_key: data_quality
+          spark_python_task:
+            python_file: ./etl/tasks/gold_publish.py
+            parameters: ["--env", "{{job.parameters.env}}",
+                         "--date", "{{job.parameters.work_date}}"]
+          job_cluster_key: job_cluster
+          max_retries: 2
+      job_clusters:
+        - job_cluster_key: job_cluster
+          new_cluster:
+            spark_version: 15.4.x-scala2.12
+            node_type_id: Standard_DS3_v2
+            num_workers: 0
+            custom_tags:
+              ResourceClass: SingleNode
+            spark_conf:
+              spark.master: local[*, 4]
+              spark.databricks.cluster.profile: singleNode
+

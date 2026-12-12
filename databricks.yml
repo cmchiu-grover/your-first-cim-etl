@@ -1,0 +1,23 @@
+# Databricks Asset Bundle: the same job that runs locally with
+# `python -m etl.job`, expressed as a Databricks Job.
+# Deploy:  databricks bundle deploy -t dev   (or -t prod)
+bundle:
+  name: your-first-cim-etl
+
+variables:
+  env:
+    description: Target schema namespace (dev while testing, prod after merge)
+    default: dev
+
+include:
+  - resources/*.yml
+
+targets:
+  dev:
+    mode: development
+    variables:
+      env: dev
+  prod:
+    mode: production
+    variables:
+      env: prod
