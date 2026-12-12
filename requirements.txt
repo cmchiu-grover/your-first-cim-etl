@@ -1,2 +1,7 @@
 deltalake>=0.18,<1.0
 pyarrow>=14.0
+# microservice (etl/service.py): APScheduler trigger + HTTP API
+apscheduler>=3.10,<4
+fastapi>=0.110
+uvicorn>=0.29
+mysql-connector-python>=8.0

@@ -1,50 +1,69 @@
 # Your First CIM ETL
 
-A public demonstration of the **Databricks Jobs & pipelines** pattern —
-explicit task DAG, Bronze/Silver/Gold medallion layers, dev/prod schema
-separation, data-quality gates, idempotent publishing — rebuilt on the
-simulated manufacturing data from
-[Your First CIM](https://github.com/cmchiu-grover/your-first-cim).
+## 相關 repo
 
-The internal version of this workflow runs on proprietary systems and
-cannot be published, so the same architecture is reproduced here with
-public demo data: no internal code, data, or system names. The Gold layer
-published by this pipeline is what a dashboard — or the SKILL + MCP agent
-in [your-first-cim-agent](https://github.com/cmchiu-grover/your-first-cim-agent) —
-queries.
+- [your-first-cim](https://github.com/cmchiu-grover/your-first-cim) — 這份資料的來源 CIM web app
+- [your-first-cim-agent](https://github.com/cmchiu-grover/your-first-cim-agent) — 查詢 Gold 層的 SKILL + FastMCP agent
 
-## Architecture
+**Databricks Jobs & pipelines** 模式的示範。
+
+會顯示 task DAG、
+Bronze/Silver/Gold 三層架構、dev/prod schema 分離等，用 [Your First CIM](https://github.com/cmchiu-grover/your-first-cim)
+的模擬製造資料重現。
+
+這條 pipeline 發布的 Gold 層，就是 dashboard，也是
+[your-first-cim-agent](https://github.com/cmchiu-grover/your-first-cim-agent)
+裡的 SKILL + MCP Agent 所查詢的資料來源。
+
+## 目錄結構
+
+```
+etl/
+  simulate.py     來源模擬（抽離的每日產生器）
+  bronze.py       原始附加寫入＋擷取 metadata
+  silver.py       去重 / 驗證 / 對齊維度
+  quality.py      資料品質關卡 + JSON 報告
+  gold.py         每日 OEE + 稼動率，Delta MERGE 發布
+  job.py          DAG runner（依賴、重試、backfill）
+  tasks/          Databricks spark_python_task 進入點
+databricks.yml    Asset Bundle (dev/prod targets)
+resources/job.yml Job 定義（排程、tasks、depends_on）
+tests/            決定性、Silver 清理、OEE 公式、冪等重跑
+data/<env>/       產生的 Delta 表（gitignored）
+```
+
+## 架構
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"fontFamily": "Segoe UI, Noto Sans TC, sans-serif", "fontSize": "16px", "primaryTextColor": "#17233b", "lineColor": "#64748b"}, "flowchart": {"curve": "basis", "nodeSpacing": 40, "rankSpacing": 60, "padding": 16}}}%%
 flowchart LR
-    subgraph Z1["① SOURCE SIMULATION"]
+    subgraph Z1["① 來源模擬"]
         direction TB
-        SIM["🏭 Simulated MES events<br/><small>eqp_status slots · eqp_wip</small>"]
+        SIM["🏭 模擬 MES 事件<br/><small>eqp_status slots · eqp_wip</small>"]
     end
     subgraph Z2["② BRONZE"]
         direction TB
-        BR["🥉 Raw Delta tables<br/><small>append-only + _ingested_at<br/>_source · _batch_id</small>"]
+        BR["🥉 原始 Delta 表<br/><small>只附加寫入 + _ingested_at<br/>_source · _batch_id</small>"]
     end
     subgraph Z3["③ SILVER"]
         direction TB
-        SI["🥈 Cleaned + conformed<br/><small>dedupe · validate intervals<br/>join equipment / station / product</small>"]
-        DQ["✅ Data quality gate<br/><small>7 checks · JSON report</small>"]
+        SI["🥈 清理＋對齊維度<br/><small>去重 · 驗證時間區間<br/>join 設備 / 站點 / 產品</small>"]
+        DQ["✅ 資料品質關卡<br/><small>7 項檢查 · JSON 報告</small>"]
         SI --> DQ
     end
     subgraph Z4["④ GOLD"]
         direction TB
-        GO["🥇 final_oee<br/><small>daily OEE per equipment<br/>Delta MERGE (idempotent)</small>"]
-        GU["🥇 equipment_utilization<br/><small>run / down / idle hours</small>"]
+        GO["🥇 final_oee<br/><small>每台設備每日 OEE<br/>Delta MERGE（冪等）</small>"]
+        GU["🥇 equipment_utilization<br/><small>run / down / idle 時數</small>"]
     end
-    subgraph Z5["⑤ CONSUMERS"]
+    subgraph Z5["⑤ 消費者"]
         direction TB
         DASH["📊 Dashboard / Gantt"]
         MCP["🤖 MCP Agent<br/><small>your-first-cim-agent</small>"]
     end
-    SIM ==>|"1 · simulate"| BR
-    BR ==>|"2 · clean"| SI
-    DQ ==>|"3 · publish"| GO
+    SIM ==>|"1 · 模擬"| BR
+    BR ==>|"2 · 清理"| SI
+    DQ ==>|"3 · 發布"| GO
     DQ ==> GU
     GO -.-> DASH
     GO -.-> MCP
@@ -66,22 +85,23 @@ flowchart LR
     style Z5 fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#1d4ed8
 ```
 
-## Job workflow (task DAG)
+## Job workflow（task DAG）
 
-One scheduled job, five tasks with explicit `depends_on` — the same shape
-as a Databricks Job. A task only starts when its upstream task succeeded;
-the data-quality gate must pass before anything is published to Gold.
+排程 job & 5個 task，架構和 Databricks Job
+模式的類似。
+
+Task 只會在上一層的成功後才啟動；並且設有資料品質測試，必須通過才能發布到 Gold。
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"fontFamily": "Segoe UI, Noto Sans TC, sans-serif", "fontSize": "16px", "primaryTextColor": "#17233b", "lineColor": "#64748b"}, "flowchart": {"curve": "basis", "nodeSpacing": 40, "rankSpacing": 55, "padding": 16}}}%%
 flowchart LR
-    TRIG["⏰ Schedule trigger<br/><small>daily 06:30 Asia/Taipei<br/>parameters: env · work_date</small>"]
-    T1["1 · simulate_sources<br/><small>eqp_status slots + eqp_wip<br/>deterministic per date</small>"]
-    T2["2 · bronze_ingest<br/><small>append raw events<br/>_ingested_at · _batch_id</small>"]
-    T3["3 · silver_transform<br/><small>dedupe · validate · join dims</small>"]
-    T4{"4 · data_quality<br/><small>7 checks · DQ report</small>"}
-    T5["5 · gold_publish<br/><small>daily OEE · Delta MERGE<br/>idempotent rerun / backfill</small>"]
-    FAIL["⛔ Job fails<br/><small>Gold not published</small>"]
+    TRIG["⏰ 排程觸發<br/><small>每日 06:30 Asia/Taipei<br/>參數：env · work_date</small>"]
+    T1["1 · 模擬_sources<br/><small>eqp_status 時段 + eqp_wip<br/>依日期決定性產生</small>"]
+    T2["2 · bronze_ingest<br/><small>附加原始事件<br/>_ingested_at · _batch_id</small>"]
+    T3["3 · silver_transform<br/><small>去重 · 驗證 · join 維度</small>"]
+    T4{"4 · data_quality<br/><small>7 項檢查 · DQ 報告</small>"}
+    T5["5 · gold_publish<br/><small>每日 OEE · Delta MERGE<br/>冪等重跑 / backfill</small>"]
+    FAIL["⛔ Job 失敗<br/><small>不發布 Gold</small>"]
     OUT["📊 Dashboard / Gantt<br/>🤖 MCP Agent"]
 
     TRIG ==> T1
@@ -106,54 +126,36 @@ flowchart LR
     class OUT consumer
 ```
 
-Every task retries up to 2 times; a failed task stops the job instead of
-letting downstream tasks run on stale data. The same DAG is declared for
-Databricks in [`resources/job.yml`](resources/job.yml) and executed
-locally by [`etl/job.py`](etl/job.py).
+每個 task 最多重試 2 次；task 失敗就停掉整個 job，不讓下游拿舊資料繼續跑。
 
-## Origin: from time-based schedule to task DAG
+同一份 DAG 在[`resources/job.yml`](resources/job.yml) 是示範給在 Databricks 上使用的，
+本專案則由 [`etl/job.py`](etl/job.py) 執行。
 
-This code was extracted and refactored from Your First CIM's daily jobs.
-The original used APScheduler with five clock-time triggers; ordering was
-implied by the gaps between them, so a slow or failed task silently broke
-the next one. The refactor declares real dependencies instead:
+## 公司內部模式 vs 這個示範
 
-| Original (APScheduler, Asia/Taipei) | This repo (task DAG) |
-|---|---|
-| 06:30 `generate_eqp_status` | `simulate_sources` (status slots + WIP, deterministic per date) |
-| 06:39 `generate_eqp_wip` | folded into `simulate_sources` |
-| — (wrote straight to MySQL) | `bronze_ingest` (raw append + ingestion metadata) |
-| 06:42 `generate_temp_oee` | `silver_transform` + `data_quality` gate |
-| 06:45 `process_oee_data` (temp_oee → final_oee) | `gold_publish` (Delta MERGE, idempotent rerun) |
-| 06:36 `generate_gantt_chart` | downstream consumer of Gold, not a pipeline task |
-| ordering by clock gaps | explicit `depends_on`, retries, fail-stop before Gold |
+本專案從 Your First CIM 的每日 job 抽離並重構而來。
 
-## Internal pattern vs this demo
+| 內部模式                                | Your First CIM                                            |
+| --------------------------------------- | --------------------------------------------------------- |
+| Databricks Jobs & pipelines，排程 task  | `etl/job.py` DAG runner + `databricks.yml` Asset Bundle   |
+| MES metadata 作為來源                   | 模擬設備狀態事件 + WIP                                    |
+| Bronze / Silver / Gold Delta 表         | 相同三層，本機 Delta Lake 表（delta-rs）                  |
+| dev schema 測試，merge 後寫 prod schema | `--env dev\|prod` → `data/<env>/{bronze,silver,gold}`     |
+| 版本控制分離 dev/prod                   | 同一份程式碼，env 參數切換；bundle targets `dev` / `prod` |
+| 可直接給 dashboard 用的彙總             | `gold/final_oee`, `gold/equipment_utilization`            |
+| 專有資料                                | 只有模擬資料                                              |
 
-| Internal pattern (not public) | This repo (Your First CIM) |
-|---|---|
-| Databricks Jobs & pipelines, scheduled tasks | `etl/job.py` DAG runner + `databricks.yml` Asset Bundle |
-| MES metadata as source | Simulated equipment-status events + WIP |
-| Bronze / Silver / Gold Delta tables | Same layers, local Delta Lake tables (delta-rs) |
-| Dev schema for testing, prod schema after merge | `--env dev\|prod` → `data/<env>/{bronze,silver,gold}` |
-| Version control separating dev/prod | Same code, env parameter; bundle targets `dev` / `prod` |
-| Dashboard-ready aggregates | `gold/final_oee`, `gold/equipment_utilization` |
-| Proprietary data | Simulated production data only |
-
-## Dev / Prod flow
+## Dev / Prod 流程
 
 ```
-local development ──► run with --env dev ──► verify Silver/Gold + DQ report
+本機開發 ──► 用 --env dev 執行 ──► 驗證 Silver/Gold + DQ 報告
         │                                            │
-        └────────────── merge to main ───────────────┘
+        └────────────── merge 到 main ───────────────┘
                               │
-                    scheduled job runs --env prod
+                    排程 job 用 --env prod 執行
 ```
 
-The same code runs against both namespaces; only the `env` parameter
-changes, so what was tested in dev is exactly what publishes to prod.
-
-## Run locally
+## 本機執行
 
 ```bash
 pip install -r requirements.txt
@@ -162,7 +164,7 @@ python -m etl.job --date 2026-12-12 --env prod --backfill-days 7
 pytest tests -q
 ```
 
-Sample output:
+範例輸出：
 
 ```
 === job start env=dev work_date=2026-12-12 ===
@@ -179,44 +181,3 @@ Sample output:
   gold EQP-06 2026-12-12 OEE=33.12 avail=68.66 perf=48.24
 === job succeeded env=dev work_date=2026-12-12 ===
 ```
-
-Notes on the sample: the source simulation deliberately emits one
-duplicate event and one invalid interval; Silver removes both
-(194 → 192 rows) and the DQ gate verifies the result before Gold is
-published. Rerunning the same date is safe: Bronze appends a new batch,
-Silver dedupes by `event_id`, and Gold merges on `(eqp_code, work_date)`.
-
-OEE formulas are carried over from the original jobs:
-`avail_rate = run_hours / 24 * 100`,
-`perf_rate = sum(wip_qty * standard_time) / avail_minutes * 100`,
-`oee_rate = avail_rate * perf_rate / 100`.
-
-## Databricks deployment
-
-`databricks.yml` + `resources/job.yml` define the same DAG as a
-Databricks Asset Bundle job: daily 06:30 Asia/Taipei schedule,
-`depends_on` between tasks, `env` / `work_date` job parameters, and
-per-task retries. Deploy with `databricks bundle deploy -t dev`
-(or `-t prod` after merge).
-
-## Layout
-
-```
-etl/
-  simulate.py     source simulation (extracted daily generators)
-  bronze.py       raw append + ingestion metadata
-  silver.py       dedupe / validate / conform dimensions
-  quality.py      data-quality gate + JSON report
-  gold.py         daily OEE + utilization, Delta MERGE publish
-  job.py          DAG runner (dependencies, retries, backfill)
-  tasks/          Databricks spark_python_task entry points
-databricks.yml    Asset Bundle (dev/prod targets)
-resources/job.yml Job definition (schedule, tasks, depends_on)
-tests/            determinism, Silver cleaning, OEE formula, idempotent rerun
-data/<env>/       generated Delta tables (gitignored)
-```
-
-## Related repos
-
-- [your-first-cim](https://github.com/cmchiu-grover/your-first-cim) — the CIM web app this data comes from
-- [your-first-cim-agent](https://github.com/cmchiu-grover/your-first-cim-agent) — SKILL + FastMCP agent querying the Gold layer

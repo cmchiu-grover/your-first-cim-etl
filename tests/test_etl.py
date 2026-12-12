@@ -62,3 +62,89 @@ def test_env_isolation(tmp_path):
     with pytest.raises(ValueError):
         Config(env="staging", data_root=tmp_path)
     assert Config(env="prod", data_root=tmp_path).base.name == "prod"
+
+
+def test_publish_skipped_without_db_env(tmp_path, monkeypatch):
+    from etl.publish import publish_mysql
+    monkeypatch.delenv("CIM_DB_HOST", raising=False)
+    cfg = Config(env="dev", data_root=tmp_path)
+    result = publish_mysql(cfg, WORK_DATE)
+    assert "skipped" in result
+
+
+class _FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, params=()):
+        self.conn.calls.append((sql, params))
+        self._rows = []
+        if "FROM eqp_info" in sql:
+            self._rows = [(1, "EQP-01")]
+        elif "FROM prod_info" in sql:
+            self._rows = [(1, "P-100")]
+
+    def fetchall(self):
+        return self._rows
+
+    def close(self):
+        pass
+
+
+class _FakeConn:
+    def __init__(self):
+        self.calls = []
+        self.committed = False
+
+    def cursor(self):
+        return _FakeCursor(self)
+
+    def commit(self):
+        self.committed = True
+
+
+def test_publish_rows_idempotent_replace_and_skip_unmatched():
+    from etl.publish import publish_rows
+    conn = _FakeConn()
+    oee = [{"eqp_code": "EQP-01", "station_name": "ETCH-01",
+            "module_name": "ETCH", "oee_rate": 25.0,
+            "avail_rate": 50.0, "perf_rate": 50.0}]
+    status = [
+        {"eqp_code": "EQP-01", "start_time": "2026-12-12T00:00:00",
+         "end_time": "2026-12-12T01:00:00", "hours": 1.0, "status_id": 1},
+        {"eqp_code": "EQP-99", "start_time": "2026-12-12T00:00:00",
+         "end_time": "2026-12-12T01:00:00", "hours": 1.0, "status_id": 1},
+    ]
+    wip = [{"eqp_code": "EQP-01", "prod_code": "P-100", "wip_qty": 10},
+           {"eqp_code": "EQP-01", "prod_code": "P-999", "wip_qty": 5}]
+    report = publish_rows(conn, WORK_DATE, oee, status, wip)
+    assert report == {"final_oee": 1, "eqp_status": 1, "eqp_wip": 1,
+                      "skipped_eqp_codes": ["EQP-99"],
+                      "skipped_prod_codes": ["P-999"]}
+    assert conn.committed
+    deletes = [sql for sql, _ in conn.calls if sql.startswith("DELETE")]
+    assert len(deletes) == 3  # final_oee + eqp_status + eqp_wip, by date
+
+
+def test_service_health_and_manual_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("ETL_DATA_ROOT", str(tmp_path))
+    monkeypatch.delenv("CIM_DB_HOST", raising=False)
+    monkeypatch.delenv("ETL_RUN_ON_STARTUP", raising=False)
+    # Config reads ETL_DATA_ROOT at import time via dataclass default;
+    # point the service at tmp_path explicitly instead.
+    import etl.service as service
+    from fastapi.testclient import TestClient
+    orig_config = service.Config
+    service.Config = lambda env="dev": orig_config(env=env, data_root=tmp_path)
+    try:
+        with TestClient(service.app) as client:
+            health = client.get("/health").json()
+            assert health["status"] == "ok" and health["next_run"]
+            resp = client.post("/jobs/run",
+                               json={"date": "2026-12-12", "env": "dev"})
+            assert resp.status_code == 200
+            tasks = resp.json()["last"]["tasks"]
+            assert tasks["gold_publish"]["result"]["final_oee_rows"] == 6
+            assert "skipped" in tasks["publish_mysql"]["result"]
+    finally:
+        service.Config = orig_config

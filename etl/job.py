@@ -23,6 +23,7 @@ from typing import Callable
 from .bronze import bronze_ingest
 from .config import Config
 from .gold import gold_publish
+from .publish import publish_mysql
 from .quality import data_quality
 from .silver import silver_transform
 from .simulate import simulate_sources
@@ -45,6 +46,9 @@ TASKS = [
     Task("silver_transform", silver_transform, ["bronze_ingest"]),
     Task("data_quality", data_quality, ["silver_transform"]),
     Task("gold_publish", gold_publish, ["data_quality"]),
+    # Local microservice only: publish Gold/Silver into the CIM MySQL
+    # the web app and MCP server read. Skipped when CIM_DB_HOST unset.
+    Task("publish_mysql", publish_mysql, ["gold_publish"]),
 ]
 
 
