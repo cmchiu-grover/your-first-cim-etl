@@ -66,6 +66,51 @@ flowchart LR
     style Z5 fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#1d4ed8
 ```
 
+## Job workflow (task DAG)
+
+One scheduled job, five tasks with explicit `depends_on` — the same shape
+as a Databricks Job. A task only starts when its upstream task succeeded;
+the data-quality gate must pass before anything is published to Gold.
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Segoe UI, Noto Sans TC, sans-serif", "fontSize": "16px", "primaryTextColor": "#17233b", "lineColor": "#64748b"}, "flowchart": {"curve": "basis", "nodeSpacing": 40, "rankSpacing": 55, "padding": 16}}}%%
+flowchart LR
+    TRIG["⏰ Schedule trigger<br/><small>daily 06:30 Asia/Taipei<br/>parameters: env · work_date</small>"]
+    T1["1 · simulate_sources<br/><small>eqp_status slots + eqp_wip<br/>deterministic per date</small>"]
+    T2["2 · bronze_ingest<br/><small>append raw events<br/>_ingested_at · _batch_id</small>"]
+    T3["3 · silver_transform<br/><small>dedupe · validate · join dims</small>"]
+    T4{"4 · data_quality<br/><small>7 checks · DQ report</small>"}
+    T5["5 · gold_publish<br/><small>daily OEE · Delta MERGE<br/>idempotent rerun / backfill</small>"]
+    FAIL["⛔ Job fails<br/><small>Gold not published</small>"]
+    OUT["📊 Dashboard / Gantt<br/>🤖 MCP Agent"]
+
+    TRIG ==> T1
+    T1 ==>|depends_on| T2
+    T2 ==>|depends_on| T3
+    T3 ==>|depends_on| T4
+    T4 ==>|pass| T5
+    T4 -.->|fail| FAIL
+    T5 -.-> OUT
+
+    classDef trig fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#17233b
+    classDef task fill:#f1f5f9,stroke:#475569,stroke-width:2px,color:#17233b
+    classDef gate fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#17233b
+    classDef gold fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#17233b
+    classDef fail fill:#fee2e2,stroke:#dc2626,stroke-width:2px,color:#17233b
+    classDef consumer fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#17233b
+    class TRIG trig
+    class T1,T2,T3 task
+    class T4 gate
+    class T5 gold
+    class FAIL fail
+    class OUT consumer
+```
+
+Every task retries up to 2 times; a failed task stops the job instead of
+letting downstream tasks run on stale data. The same DAG is declared for
+Databricks in [`resources/job.yml`](resources/job.yml) and executed
+locally by [`etl/job.py`](etl/job.py).
+
 ## Origin: from time-based schedule to task DAG
 
 This code was extracted and refactored from Your First CIM's daily jobs.
